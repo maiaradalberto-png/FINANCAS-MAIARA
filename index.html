@@ -1577,10 +1577,11 @@ function renderExtract(){
   </div>
   <div class="card">
     ${items.length===0?'<div style="text-align:center;color:var(--muted);padding:32px">Nenhum lançamento neste período.</div>':
-    `<table class="tbl"><thead><tr><th>Tipo</th><th>Descrição</th><th>Data</th><th>Banco</th><th>Valor</th><th></th></tr></thead><tbody>
+    `<table class="tbl"><thead><tr><th>Tipo</th><th>Descrição</th><th>Categoria</th><th>Data</th><th>Banco</th><th>Valor</th><th></th></tr></thead><tbody>
     ${items.map(e=>{const bname=DB.banks.find(b=>b.id==e.bankId)?.bank||'—';return`<tr>
       <td><div style="width:32px;height:32px;border-radius:9px;background:${e.value>=0?'var(--greenL)':'var(--redL)'};display:flex;align-items:center;justify-content:center">${icon(e.value>=0?'receive':'pay',14,e.value>=0?'var(--green)':'var(--red)')}</div></td>
       <td style="font-weight:600">${e.desc}${e.conc?`<div style="font-size:11px;font-weight:400;margin-top:2px;color:${e.conc.status==='pendente'?'var(--red)':'var(--muted)'}">${e.conc.status==='pendente'?'⚠️ pendente de conciliação':e.conc.status==='ignorado'?'🚫 ignorado na conciliação':e.conc.tipo==='criado'?'🆕 lançado como novo':'✅ conciliado'}</div>`:''}</td>
+      <td>${extCatSelect(e)}</td>
       <td style="color:var(--muted);font-size:13px">${e.date}</td>
       <td><span class="badge badge-lilac">${bname}</span></td>
       <td style="font-weight:800;color:${e.value>=0?'var(--green)':'var(--red)'}">${e.value>=0?'+':''}${fmt(e.value)}</td>
@@ -1589,6 +1590,34 @@ function renderExtract(){
   </div>`;
 }
 function setFiltBank(id){ filterBankId=id; render() }
+
+// Categoria no extrato: usa a da conta vinculada (A Pagar / A Receber); senão, a do próprio lançamento
+function extLinkedItem(e){
+  if(!e.conc||e.conc.status!=='ok'||!e.conc.itemId) return null;
+  return (e.value<0?DB.payables:DB.receivables).find(x=>x.id===e.conc.itemId)||null;
+}
+function extCat(e){ const it=extLinkedItem(e); return (it?it.cat:e.cat)||'' }
+function extCatSelect(e){
+  const cur=extCat(e);
+  const opts=[...CATEGORIES]; if(cur&&!opts.includes(cur)) opts.push(cur);
+  const red=!cur||cur==='A classificar';
+  return `<select class="inp" style="padding:5px 8px;font-size:12px;min-width:140px;${red?'border-color:var(--red);color:var(--red)':''}" onchange="setExtCat('${e.id}',this.value)">
+    <option value="">— Sem categoria —</option>
+    ${opts.map(o=>`<option value="${o}"${o===cur?' selected':''}>${o}</option>`).join('')}
+  </select>`;
+}
+async function setExtCat(extId,cat){
+  const e=DB.extracts.find(x=>x.id===extId); if(!e) return;
+  const it=extLinkedItem(e);
+  if(it){
+    const key=e.value<0?'payables':'receivables';
+    DB[key]=DB[key].map(x=>x.id===it.id?{...x,cat}:x);
+    await saveCollection(key);
+  }
+  e.cat=cat||undefined;
+  await saveCollection('extracts');
+  render(); toast('Categoria atualizada 💜');
+}
 function openExtractModal(){
   openModal('Novo Lançamento',`
     <div class="field"><label>Conta Bancária</label><select class="inp" id="f_bankId"><option value="">Selecione...</option>${DB.banks.map(b=>`<option value="${b.id}">${b.bank} — ${b.type}</option>`).join('')}</select></div>
@@ -1713,10 +1742,10 @@ function concCriarNovo(t, bankName){
   const amt = Math.abs(t.value);
   const id = uid();
   if(t.value < 0){
-    DB.payables.push({id, desc:t.desc, value:amt, due:t.date, dataPagamento:t.date, bank:bankName, cat:CAT_CLASSIFICAR,
+    DB.payables.push({id, desc:t.desc, value:amt, due:t.date, dataPagamento:t.date, bank:bankName, cat:t.cat||CAT_CLASSIFICAR,
       paid:true, formaPagamento:concFormaPag(t.desc), origem:'ofx', fitid:t.fitid||t.id, concExtId:t.id});
   } else {
-    DB.receivables.push({id, desc:t.desc, value:amt, due:t.date, dataRecebimento:t.date, bank:bankName, cat:CAT_CLASSIFICAR,
+    DB.receivables.push({id, desc:t.desc, value:amt, due:t.date, dataRecebimento:t.date, bank:bankName, cat:t.cat||CAT_CLASSIFICAR,
       received:true, origem:'ofx', fitid:t.fitid||t.id, concExtId:t.id});
   }
   return id;
