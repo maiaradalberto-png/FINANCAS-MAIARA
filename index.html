@@ -619,6 +619,21 @@ function totalPaid(m){ return DB.payables.filter(p=>p.due?.startsWith(m)&&p.paid
 function totalRec(m){ return DB.receivables.filter(r=>r.due?.startsWith(m)&&!r.received).reduce((s,r)=>s+Number(r.value),0) }
 function totalReceived(m){ return DB.receivables.filter(r=>r.due?.startsWith(m)&&r.received).reduce((s,r)=>s+Number(r.value),0) }
 function cardExpValue(e){ return e.ofxImport ? Number(e.value) : Number(e.value)/Number(e.installments||1) }
+// Pagamentos e estornos ficam negativos no cartão e abatem da fatura
+const CAT_PAG_FATURA = 'Pagamento Parcial da Fatura';
+const CAT_FATURA = 'Cartão de Crédito';
+function isPagFatura(e){ return !!e.pagamento }
+function centavos(n){ return Math.round(Number(n||0)*100)/100 }
+function totalFaturaCartao(cardId, month){
+  return centavos(DB.cardExp.filter(e=>e.cardId===cardId && e.month===month).reduce((s,e)=>s+cardExpValue(e),0));
+}
+// Atualiza no A Pagar o que falta pagar da fatura (compras - estornos - pagamentos)
+function recalcFatura(cardId, month, due){
+  const total = Math.max(0, totalFaturaCartao(cardId, month));
+  DB.payables = DB.payables.map(p=>p.faturaKey===`fatura_${cardId}_${month}` ? {...p, value:total, ...(due?{due}:{})} : p);
+  return total;
+}
+function diasEntre(a,b){ return Math.abs(new Date(a)-new Date(b))/86400000 }
 function totalCardMonth(m){ return DB.cardExp.filter(e=>e.month===m).reduce((s,e)=>s+cardExpValue(e),0) }
 function totalBalance(){ return DB.banks.reduce((s,b)=>s+Number(b.balance),0) }
 function totalInvested(){ return DB.investments.reduce((s,i)=>s+Number(i.invested),0) }
@@ -626,7 +641,7 @@ function totalInvestCurrent(){ return DB.investments.reduce((s,i)=>s+Number(i.cu
 function spendByCategory(m){
   const map={};
   DB.payables.filter(p=>p.due?.startsWith(m)).forEach(p=>{ const c=p.cat||'Outros'; map[c]=(map[c]||0)+Number(p.value) });
-  DB.cardExp.filter(e=>e.month===m).forEach(e=>{ const c=e.cat||'Outros'; map[c]=(map[c]||0)+cardExpValue(e) });
+  DB.cardExp.filter(e=>e.month===m && !isPagFatura(e)).forEach(e=>{ const c=e.cat||'Outros'; map[c]=(map[c]||0)+cardExpValue(e) });
   return map;
 }
 function last6Months(){ const r=[]; for(let i=5;i>=0;i--) r.push(addMonth(selMonth,-i)); return r }
@@ -853,7 +868,7 @@ async function togglePay(id){
     if(!confirm('Esta conta foi baixada pelo extrato. Desmarcar o pagamento desfaz o vínculo e o lançamento do extrato volta para Pendências. Continuar?')) return;
     const antes=p._antes||{};
     DB.payables=DB.payables.map(x=>x.id==id?{...concLimparVinculo(x),paid:false,dataPagamento:antes.dataPagamento,valorPago:antes.valorPago}:x);
-    const e=DB.extracts.find(x=>x.id===p.concExtId); if(e) concVoltarPendente(e, e.conc.motivo);
+    const e=DB.extracts.find(x=>x.id===p.concExtId); if(e){ await concDesfazerAbate(e); concVoltarPendente(e, e.conc.motivo||'Pagamento desmarcado. Escolha o que fazer com este lançamento.'); }
     await saveCollection('payables'); await saveCollection('extracts'); render(); return;
   }
   DB.payables=DB.payables.map(x=>x.id==id?{...x,paid:!x.paid}:x); await saveAll('payables'); render()
@@ -863,7 +878,7 @@ async function delPay(id){
   const vinc=p&&p.concExtId;
   if(!confirm(vinc?'Excluir? Esta conta está vinculada ao extrato — o lançamento do extrato volta para Pendências.':'Excluir?'))return;
   DB.payables=DB.payables.filter(x=>x.id!=id); await cloudDelete(TABLES.payables,id);
-  if(vinc){ const e=DB.extracts.find(x=>x.id===p.concExtId); if(e){ concVoltarPendente(e,'A conta vinculada foi excluída. Escolha o que fazer com este lançamento.'); await saveCollection('extracts'); } }
+  if(vinc){ const e=DB.extracts.find(x=>x.id===p.concExtId); if(e){ await concDesfazerAbate(e); concVoltarPendente(e,'A conta vinculada foi excluída. Escolha o que fazer com este lançamento.'); await saveCollection('extracts'); } }
   render(); toast('Excluído','var(--red)')
 }
 
@@ -968,7 +983,8 @@ function renderCards(){
   ${DB.cards.map(c=>{
     const exps=DB.cardExp.filter(e=>e.cardId==c.id&&e.month===selMonth);
     const total=exps.reduce((s,e)=>s+cardExpValue(e),0);
-    const pct=c.limit?Math.min(100,total/c.limit*100):0;
+    const pct=c.limit?Math.max(0,Math.min(100,total/c.limit*100)):0;
+    const pagos=exps.filter(isPagFatura).reduce((s,e)=>s-cardExpValue(e),0);
     return `<div style="background:linear-gradient(135deg,var(--lilacDeep),var(--lilacMid));border-radius:20px;padding:22px;margin-bottom:18px;color:#fff;box-shadow:0 4px 24px rgba(124,82,184,.2)">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:16px">
         <div><div style="font-weight:800;font-size:17px">${c.name}</div><div style="font-size:12px;opacity:.8">${c.brand} · ${c.bank} · Fecha dia ${c.closing} · Vence dia ${c.due}</div></div>
@@ -978,6 +994,7 @@ function renderCards(){
         </div>
       </div>
       <div style="font-size:28px;font-weight:900;margin-bottom:4px">${fmt(total)}</div>
+      ${pagos?`<div style="font-size:12px;margin-bottom:6px">Compras ${fmt(total+pagos)} − pagamentos ${fmt(pagos)} = <b>falta pagar ${fmt(Math.max(0,total))}</b></div>`:''}
       <div style="font-size:12px;opacity:.75;margin-bottom:10px">Limite: ${fmt(c.limit)} — usado ${pct.toFixed(0)}%</div>
       <div style="background:rgba(255,255,255,.2);border-radius:8px;height:7px;margin-bottom:16px">
         <div style="width:${pct}%;background:${pct>80?'#ff6b8a':'#fff'};height:7px;border-radius:8px;transition:width .4s"></div>
@@ -999,7 +1016,7 @@ function renderCards(){
             <td style="padding:7px 8px;opacity:.8">
               <span style="cursor:pointer;text-decoration:underline dotted" onclick="editCardExpCat('${e.id}')" title="Clique para editar categoria">${e.cat||'—'} ✏️</span>
             </td>
-            <td style="padding:7px 8px;text-align:right;font-weight:700">${fmt(cardExpValue(e))}</td>
+            <td style="padding:7px 8px;text-align:right;font-weight:700;${cardExpValue(e)<0?'color:#a8f0c8':''}">${fmt(cardExpValue(e))}</td>
             <td style="padding:7px 8px"><button onclick="delCardExp('${e.id}')" style="background:rgba(255,100,100,.4);border:none;border-radius:6px;padding:4px 6px;cursor:pointer">${icon('trash',12,'#fff')}</button></td>
           </tr>`).join('')}</tbody>
         </table>
@@ -1450,16 +1467,10 @@ async function importCardOFX(cardId){
   reader.onload = async function(e){
     const text = e.target.result;
     const txns = [...text.matchAll(/<STMTTRN>([\s\S]*?)<\/STMTTRN>/gi)];
-    let count = 0, skipped = 0;
-    let totalFatura = 0;
-
-    // calcula o total real da fatura a partir de TODOS os itens do arquivo OFX
-    txns.forEach(m => {
-      const block = m[1];
-      const getVal = tag => { const r = new RegExp(`<${tag}>([^<\r\n]+)`,'i'); const match = r.exec(block); return match?match[1].trim():''; };
-      const trnamt = parseFloat(getVal('TRNAMT').replace(',','.'));
-      if(!isNaN(trnamt)) totalFatura += Math.abs(trnamt);
-    });
+    let count = 0, skipped = 0, pagAnterior = 0;
+    const baseDesc = d => String(d||'').replace(/\s*-?\s*[Pp]arcela\s+\d+\/\d+/,'').replace(/\s\d+\/\d+\s*$/,'').trim().toLowerCase();
+    const faturaAnterior = DB.payables.find(p=>p.faturaKey===`fatura_${cardId}_${addMonth(month,-1)}`);
+    const mesesAfetados = new Set([month]);
 
     txns.forEach(m => {
       const block = m[1];
@@ -1467,111 +1478,89 @@ async function importCardOFX(cardId){
 
       const dtpost = getVal('DTPOSTED');
       const trnamt = parseFloat(getVal('TRNAMT').replace(',','.'));
+      const tipo   = getVal('TRNTYPE').toUpperCase();
       const memo   = getVal('NAME') || getVal('MEMO') || 'Importado OFX';
       const fitid  = getVal('FITID');
+      if(isNaN(trnamt) || trnamt===0) return;
 
-      if(isNaN(trnamt)) return;
-
-      const impKey = 'card_' + fitid;
-      if(fitid && DB.cardExp.find(x => x.impKey === impKey)){ skipped++; return; }
+      const ehPagamento = /pagamento\s+(recebido|efetuado|de\s+fatura)|^pagamento$/i.test(memo);
+      // no OFX de cartão, compra é negativa e pagamento/estorno é positivo
+      const ehCredito = ehPagamento || (tipo==='CREDIT' ? true : tipo==='DEBIT' ? false : trnamt>0);
+      const abs = Math.abs(trnamt);
+      const valor = ehCredito ? -abs : abs;
 
       let date = dtpost;
       if(dtpost.length >= 8) date = `${dtpost.slice(0,4)}-${dtpost.slice(4,6)}-${dtpost.slice(6,8)}`;
 
-      const valor = Math.abs(trnamt);
+      const impKey = 'card_' + fitid;
+      const jaImportado = fitid && DB.cardExp.find(x => x.impKey === impKey);
+      if(jaImportado){
+        // conserta créditos que versões antigas gravaram como compra
+        if(ehCredito && Number(jaImportado.value)>0){
+          DB.cardExp = DB.cardExp.map(x=>x.id===jaImportado.id?{...x,value:valor,...(ehPagamento?{pagamento:true,cat:CAT_PAG_FATURA}:{})}:x);
+          mesesAfetados.add(jaImportado.month);
+        }
+        skipped++; return;
+      }
+
+      if(ehPagamento){
+        // pagamento da fatura anterior não abate nesta
+        if(faturaAnterior && faturaAnterior.paid && Math.abs(Number(faturaAnterior.valorPago||faturaAnterior.value)-abs)<=1){ pagAnterior++; return; }
+        // já lançado a partir do extrato da conta: só vincula
+        const doExtrato = DB.cardExp.find(x=>x.cardId===cardId && isPagFatura(x) && !x.impKey && concIgual(-Number(x.value),abs) && diasEntre(x.date,date)<=5);
+        if(doExtrato){ DB.cardExp = DB.cardExp.map(x=>x.id===doExtrato.id?{...x,impKey}:x); skipped++; return; }
+        DB.cardExp.push({id:uid(),cardId,desc:memo,value:valor,cat:CAT_PAG_FATURA,date,installments:1,installment:1,month,ofxImport:true,impKey,pagamento:true});
+        count++; return;
+      }
 
       // detectar parcelamento
       let installNum = 1, installTotal = 1;
       const parcelaMatch = memo.match(/[Pp]arcela\s+(\d+)\/(\d+)/) || memo.match(/\s(\d+)\/(\d+)\s*$/);
-      if(parcelaMatch){
+      if(parcelaMatch && !ehCredito){
         installNum   = parseInt(parcelaMatch[1]);
         installTotal = parseInt(parcelaMatch[2]);
       }
 
-      // parcela atual fica no mês do vencimento
-      // parcelas futuras vão para meses seguintes
-      const remainingInstallments = installTotal - installNum + 1;
-      for(let i = 0; i < remainingInstallments; i++){
+      // parcela já prevista por uma fatura anterior: confirma o valor real, sem duplicar
+      if(installTotal > 1){
+        const prevista = DB.cardExp.find(x=>x.cardId===cardId && x.month===month && x.ofxImport && !x.impKey
+          && Number(x.installments)===installTotal && Number(x.installment)===installNum
+          && Math.abs(Number(x.value)-valor)<=0.10 && baseDesc(x.desc)===baseDesc(memo));
+        if(prevista){
+          DB.cardExp = DB.cardExp.map(x=>x.id===prevista.id?{...x,impKey,value:valor}:x);
+          skipped++; return;
+        }
+      }
+
+      // parcela atual fica no mês do vencimento; as futuras vão para os meses seguintes
+      for(let i = 0; i < installTotal - installNum + 1; i++){
         const targetMonth = addMonth(month, i);
-        const isFirst = i === 0;
         const parcelaLabel = installTotal > 1
           ? memo.replace(/[Pp]arcela\s+\d+\/\d+/, `Parcela ${installNum + i}/${installTotal}`)
                 .replace(/\s\d+\/\d+\s*$/, ` ${installNum+i}/${installTotal}`)
           : memo;
-
         DB.cardExp.push({
-          id: uid(),
-          cardId,
-          desc: parcelaLabel,
-          value: valor,
-          cat,
-          date,
-          installments: installTotal,
-          installment: installNum + i,
-          month: targetMonth,
-          ofxImport: true,
-          impKey: isFirst ? impKey : null
+          id: uid(), cardId, desc: parcelaLabel, value: valor, cat, date,
+          installments: installTotal, installment: installNum + i, month: targetMonth,
+          ofxImport: true, impKey: i===0 ? impKey : null
         });
-
-        // cria/atualiza A Pagar para cada mês de parcela
-        if(card){
-          const faturaKeyParcela = `fatura_${cardId}_${targetMonth}`;
-          const [fy, fm] = targetMonth.split('-').map(Number);
-          // vencimento: dia do cartão no mês da parcela
-          const dueD = String(card.due||5).padStart(2,'0');
-          const dueParcela = `${fy}-${String(fm).padStart(2,'0')}-${dueD}`;
-          const jaExisteParcela = DB.payables.find(p => p.faturaKey === faturaKeyParcela);
-          if(jaExisteParcela){
-            // acumula valor desta parcela
-            DB.payables = DB.payables.map(p => p.faturaKey === faturaKeyParcela
-              ? {...p, value: Number(p.value) + valor}
-              : p);
-          } else if(i > 0) {
-            // só cria para parcelas futuras (a fatura principal é criada depois)
-            DB.payables.push({
-              id: uid(),
-              desc: `Fatura ${card.name} — ${monthLabel(targetMonth)}`,
-              value: valor,
-              due: dueParcela,
-              bank: card.bank || '',
-              cat: 'Cartão de Crédito',
-              paid: false,
-              faturaKey: faturaKeyParcela
-            });
-          }
-        }
+        mesesAfetados.add(targetMonth);
       }
       count++;
     });
 
-    if(totalFatura > 0 && card){
-      const faturaKey = `fatura_${cardId}_${month}`;
-      console.log('[OFX] totalFatura:', totalFatura, 'faturaKey:', faturaKey, 'dueDateStr:', dueDateStr, 'card:', card?.name);
-      const jaExiste = DB.payables.find(p => p.faturaKey === faturaKey);
-      console.log('[OFX] jaExiste:', jaExiste);
-      if(jaExiste){
-        DB.payables = DB.payables.map(p => p.faturaKey === faturaKey
-          ? {...p, value: totalFatura, due: dueDateStr}
-          : p);
-      } else {
-        const novoItem = {
-          id: uid(),
-          desc: `Fatura ${card.name} — ${monthLabel(month)}`,
-          value: totalFatura,
-          due: dueDateStr,
-          bank: card.bank || '',
-          cat: 'Cartão de Crédito',
-          paid: false,
-          faturaKey
-        };
-        console.log('[OFX] Criando item no Contas a Pagar:', novoItem);
-        DB.payables.push(novoItem);
-      }
-      await saveCollection('payables');
-      console.log('[OFX] payables salvos:', DB.payables.length);
-    } else {
-      console.log('[OFX] NÃO criou A Pagar — totalFatura:', totalFatura, 'card:', card?.name);
+    // cria a fatura que ainda não existe no A Pagar e recalcula todas pelos lançamentos
+    if(card){
+      mesesAfetados.forEach(mes=>{
+        const faturaKey = `fatura_${cardId}_${mes}`;
+        if(!DB.payables.find(p=>p.faturaKey===faturaKey) && totalFaturaCartao(cardId,mes)>0){
+          DB.payables.push({id:uid(), desc:`Fatura ${card.name} — ${monthLabel(mes)}`, value:0,
+            due: `${mes}-${String(card.due||5).padStart(2,'0')}`, bank:card.bank||'', cat:CAT_FATURA, paid:false, faturaKey});
+        }
+        recalcFatura(cardId, mes, mes===month ? dueDateStr : undefined);
+      });
     }
+    const totalFatura = Math.max(0, totalFaturaCartao(cardId, month));
 
     await saveCollection('cardExp');
     await saveCollection('payables'); // garante que parcelas futuras também são salvas
@@ -1579,7 +1568,7 @@ async function importCardOFX(cardId){
     selMonth = month;
     currentTab = 'card';
     render();
-    toast(`${count} lançamentos importados! Fatura de ${fmt(totalFatura)} — vence em ${dueDateStr} ✅`, 'var(--green)');
+    toast(`${count} lançamentos novos${skipped?` (${skipped} já existiam)`:''}${pagAnterior?' · pagamento da fatura anterior ignorado':''}. Falta pagar ${fmt(totalFatura)} — vence em ${dueDateStr} ✅`, 'var(--green)');
   };
   reader.readAsText(file, 'latin1');
 }
@@ -1757,10 +1746,12 @@ function concAnalisar(t, bankName, usados){
   }
 
   if(debito){
-    // Faturas de cartão nunca têm baixa automática
+    // Pagamento de cartão: só é automático quando o mesmo pagamento já veio no OFX do cartão
     const cartao = base.filter(p=>!p.paid && concIsCartao(p) && concIgual(concValorItem(p),amt));
     if(cartao.length || CONC_CARTAO.test(t.desc)){
-      return {acao:'pendente', motivo:'Parece pagamento de fatura de cartão. Faturas não têm baixa automática — baixe manualmente ou ignore.', cands:cartao.map(p=>p.id)};
+      const exp = concPagNoCartao(t);
+      if(exp) return {acao:'abater', expId:exp.id};
+      return {acao:'pendente', motivo:'Parece pagamento de cartão. Se quitou a fatura, use Baixar. Se foi pagamento parcial ou antecipado, use Abater.', cands:cartao.map(p=>p.id), abater:concFaturasAbertas(t).map(p=>p.id)};
     }
   }
 
@@ -1774,18 +1765,59 @@ function concAnalisar(t, bankName, usados){
     return {acao:'pendente', motivo:`${exatos.length} contas em aberto com o mesmo valor. Escolha qual foi ${debito?'paga':'recebida'}.`, cands:exatos.map(x=>x.id)};
   }
 
+  const proximos = abertos.filter(x=>concProximo(amt,concValorItem(x)))
+    .sort((a,b)=>Math.abs(concValorItem(a)-amt)-Math.abs(concValorItem(b)-amt));
   const jaFeitos = elegiveis.filter(x=>isFeito(x) && concIgual(concValorItem(x),amt));
+  if(jaFeitos.length && proximos.length){
+    return {acao:'pendente', motivo:`Há conta em aberto com valor parecido e conta já ${debito?'paga':'recebida'} com esse mesmo valor (pode ser a do mês anterior). Confira o vencimento antes de escolher.`, cands:[...proximos,...jaFeitos].map(x=>x.id)};
+  }
   if(jaFeitos.length){
     return {acao:'pendente', motivo:`Já existe conta com esse valor marcada como ${debito?'paga':'recebida'} manualmente. Vincule a ela (não cria nada) ou crie uma nova.`, cands:jaFeitos.map(x=>x.id)};
   }
 
-  const proximos = abertos.filter(x=>concProximo(amt,concValorItem(x)));
   if(proximos.length){
-    proximos.sort((a,b)=>Math.abs(concValorItem(a)-amt)-Math.abs(concValorItem(b)-amt));
     return {acao:'pendente', motivo:`Valor diferente do previsto (extrato ${fmt(amt)}). Se for a mesma conta, a baixa registra o valor ${debito?'pago':'recebido'} do extrato.`, cands:proximos.map(x=>x.id)};
   }
 
   return {acao:'criar'};
+}
+
+// Pagamento com mesmo valor e data próxima já lançado no cartão e ainda sem vínculo com o extrato
+function concPagNoCartao(t, cardId){
+  return DB.cardExp.find(x=>isPagFatura(x) && !x.concExtId && (!cardId||x.cardId===cardId)
+    && concIgual(-Number(x.value),Math.abs(t.value)) && diasEntre(x.date,t.date)<=5);
+}
+// Faturas em aberto que vencem perto do pagamento
+function concFaturasAbertas(t){
+  return DB.payables.filter(p=>!p.paid && p.faturaKey && p.due>=addDays(t.date,-5) && p.due<=addDays(t.date,45)).sort((a,b)=>a.due>b.due?1:-1);
+}
+// Registra a saída da conta como pagamento de cartão e abate na fatura
+function concAbater(t, bankName, exp, fatura){
+  let criouExp = false;
+  if(!exp){
+    const [,cardId,month] = /^fatura_(.+)_(\d{4}-\d{2})$/.exec(fatura.faturaKey);
+    exp = {id:uid(),cardId,desc:'Pagamento recebido',value:-Math.abs(t.value),cat:CAT_PAG_FATURA,date:t.date,
+      installments:1,installment:1,month,ofxImport:true,impKey:null,pagamento:true};
+    DB.cardExp.push(exp); criouExp = true;
+  }
+  DB.cardExp = DB.cardExp.map(x=>x.id===exp.id?{...x,concExtId:t.id}:x);
+  const itemId = concCriarNovo({...t,cat:CAT_FATURA}, bankName);
+  recalcFatura(exp.cardId, exp.month);
+  return {status:'ok',tipo:'criado',itemId,expId:exp.id,criouExp};
+}
+// Desfaz o abatimento quando o vínculo com o extrato é desfeito
+async function concDesfazerAbate(e){
+  const exp = e.conc?.expId && DB.cardExp.find(x=>x.id===e.conc.expId);
+  if(!exp) return;
+  if(e.conc.criouExp && !exp.impKey){
+    DB.cardExp = DB.cardExp.filter(x=>x.id!==exp.id);
+    await cloudDelete(TABLES.cardExp, exp.id);
+    recalcFatura(exp.cardId, exp.month);
+    await saveCollection('payables');
+  } else {
+    DB.cardExp = DB.cardExp.map(x=>{ if(x.id!==exp.id) return x; const y={...x}; delete y.concExtId; return y });
+  }
+  await saveCollection('cardExp');
 }
 
 function concFormaPag(desc){
@@ -1830,7 +1862,7 @@ function openOFXModal(){
   openModal('Importar Extrato OFX',`
     <div style="background:var(--lilacSoft);border-radius:12px;padding:14px;margin-bottom:16px;font-size:13px;color:var(--muted);line-height:1.5">
       Selecione o banco e o arquivo .OFX do <b>extrato da conta corrente</b>.<br>
-      Com a conciliação ligada: saídas dão baixa no <b>A Pagar</b>, entradas no <b>A Receber</b>. O que não tiver conta prevista é criado já pago/recebido como <b>"${CAT_CLASSIFICAR}"</b>. Qualquer divergência vai para <b>Pendências</b>, sem baixa automática. Faturas de cartão nunca são baixadas automaticamente.
+      Com a conciliação ligada: saídas dão baixa no <b>A Pagar</b>, entradas no <b>A Receber</b>. O que não tiver conta prevista é criado já pago/recebido como <b>"${CAT_CLASSIFICAR}"</b>. Qualquer divergência vai para <b>Pendências</b>, sem baixa automática. Pagamentos de cartão abatem na fatura quando o mesmo pagamento já veio no OFX do cartão; senão, você escolhe em Pendências.
     </div>
     <div class="field"><label>Conta Bancária</label><select class="inp" id="f_bankId"><option value="">Selecione...</option>${DB.banks.map(b=>`<option value="${b.id}"${brad&&brad.id===b.id?' selected':''}>${b.bank} — ${b.type}</option>`).join('')}</select></div>
     <div class="field"><label>Arquivo OFX</label><input class="inp" id="f_ofx" type="file" accept=".ofx,.OFX" style="padding:8px"/></div>
@@ -1872,17 +1904,27 @@ async function importOFX(){
     if(conciliar){
       const usados=new Set();
       // ordena por data para casar as parcelas na ordem certa
-      [...novos].sort((a,b)=>a.date>b.date?1:-1).forEach(t=>{
+      const ordenados=[...novos].sort((a,b)=>a.date.localeCompare(b.date));
+      // 1ª passada: baixa tudo que tem valor exato, antes de qualquer sugestão por valor parecido
+      const restantes=ordenados.filter(t=>{
+        const r=concAnalisar(t,bankName,usados);
+        if(r.acao!=='baixar') return true;
+        concAplicarBaixa(t,r.id); usados.add(r.id); t.conc={status:'ok',tipo:'baixa',itemId:r.id}; res.baixados++;
+        return false;
+      });
+      // 2ª passada: o que sobrou vira pendência ou lançamento novo (sugestão não reserva a conta)
+      restantes.forEach(t=>{
         const r=concAnalisar(t,bankName,usados);
         if(r.acao==='baixar'){ concAplicarBaixa(t,r.id); usados.add(r.id); t.conc={status:'ok',tipo:'baixa',itemId:r.id}; res.baixados++; }
+        else if(r.acao==='abater'){ t.conc=concAbater(t,bankName,DB.cardExp.find(x=>x.id===r.expId)); res.baixados++; }
         else if(r.acao==='criar'){ const id=concCriarNovo(t,bankName); t.conc={status:'ok',tipo:'criado',itemId:id}; res.criados++; }
-        else { t.conc={status:'pendente',motivo:r.motivo,cands:r.cands}; r.cands.forEach(id=>usados.add(id)); res.pendentes++; }
+        else { t.conc={status:'pendente',motivo:r.motivo,cands:r.cands,abater:r.abater||[]}; res.pendentes++; }
       });
     }
 
     // salva cada coleção imediatamente (evita que um save cancele o outro)
     await saveCollection('extracts'); await saveCollection('banks');
-    if(conciliar){ await saveCollection('payables'); await saveCollection('receivables'); }
+    if(conciliar){ await saveCollection('payables'); await saveCollection('receivables'); await saveCollection('cardExp'); }
     ['extracts','banks','payables','receivables'].forEach(k=>localStorage.setItem('fm_bak_'+k,JSON.stringify(DB[k])));
     closeModal(); render();
 
@@ -1911,7 +1953,7 @@ function renderPendencias(){
     ${pend.map(e=>{
       const debito=e.value<0;
       const lista=debito?DB.payables:DB.receivables;
-      const cands=(e.conc.cands||[]).map(id=>lista.find(x=>x.id===id)).filter(Boolean);
+      const cands=(e.conc.cands||[]).map(id=>lista.find(x=>x.id===id)).filter(x=>x&&!x.fitid);
       return `<div style="border-top:1px solid var(--border);padding:12px 0">
         <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap">
           <div><div style="font-weight:700">${e.desc}</div><div style="font-size:12px;color:var(--muted)">${e.date} · ${(DB.banks.find(b=>b.id==e.bankId)?.bank)||''}</div></div>
@@ -1923,6 +1965,8 @@ function renderPendencias(){
             const feito=debito?c.paid:c.received;
             return `<button class="btn btn-ghost btn-sm" onclick="concResolver('${e.id}','vincular','${c.id}')">${feito?'🔗 Vincular a':'✅ Baixar'}: ${c.desc} · venc ${c.due} · ${fmt(concValorItem(c))}</button>`;
           }).join('')}
+          ${(e.conc.abater||[]).map(id=>DB.payables.find(p=>p.id===id)).filter(p=>p&&!p.paid).map(p=>
+            `<button class="btn btn-ghost btn-sm" onclick="concResolver('${e.id}','abater','${p.id}')">➖ Abater em: ${p.desc} · ${fmt(p.value)}</button>`).join('')}
           <button class="btn btn-ghost btn-sm" onclick="concResolver('${e.id}','criar')">🆕 Criar ${debito?'despesa':'receita'} "${CAT_CLASSIFICAR}"</button>
           <button class="btn btn-ghost btn-sm" onclick="concResolver('${e.id}','ignorar')">🚫 Ignorar</button>
         </div>
@@ -1940,6 +1984,11 @@ async function concResolver(extId, acao, itemId){
     if(item && item.fitid){ toast('Essa conta já está vinculada a outro lançamento','var(--red)'); return; }
     concAplicarBaixa(e,itemId);
     e.conc={status:'ok',tipo:'baixa',itemId,manual:true};
+  } else if(acao==='abater'){
+    const fatura=DB.payables.find(p=>p.id===itemId); if(!fatura) return;
+    const cardId=/^fatura_(.+)_\d{4}-\d{2}$/.exec(fatura.faturaKey)[1];
+    e.conc={...concAbater(e,bankName,concPagNoCartao(e,cardId),fatura),manual:true};
+    await saveCollection('cardExp');
   } else if(acao==='criar'){
     const id=concCriarNovo(e,bankName);
     e.conc={status:'ok',tipo:'criado',itemId:id,manual:true};
@@ -1956,7 +2005,7 @@ function concVoltarPendente(e, motivo){
   const bankName=(DB.banks.find(b=>b.id==e.bankId)?.bank)||'';
   const r=concAnalisar(e,bankName,new Set());
   const cands = r.acao==='baixar' ? [r.id] : (r.cands||[]);
-  e.conc={status:'pendente', motivo, cands};
+  e.conc={status:'pendente', motivo, cands, abater:r.abater||(e.value<0?concFaturasAbertas(e).filter(()=>CONC_CARTAO.test(e.desc)).map(p=>p.id):[])};
 }
 
 // Botão ↩️ no Extrato: desfaz a baixa/lançamento e devolve para Pendências
@@ -1981,6 +2030,7 @@ function concLimparVinculo(item){
 // Desfaz a conciliação quando um lançamento do extrato é excluído
 async function concDesfazer(e){
   if(!e.conc || e.conc.status!=='ok' || !e.conc.itemId) return;
+  await concDesfazerAbate(e);
   const key=e.value<0?'payables':'receivables';
   const item=DB[key].find(x=>x.id===e.conc.itemId);
   if(!item) return;
