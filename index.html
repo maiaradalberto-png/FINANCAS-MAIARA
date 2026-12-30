@@ -169,6 +169,19 @@ input,select,textarea{font-family:inherit}
   </div>
 </div>
 
+<!-- LOGIN SCREEN -->
+<div id="loginScreen" class="setup-screen" style="display:none">
+  <form class="setup-box" style="max-width:420px" onsubmit="doLogin(event)">
+    <div class="setup-logo">💜</div>
+    <div class="setup-title">FinançasMaiara</div>
+    <div class="setup-sub">Entre para acessar seus dados.</div>
+    <div class="field"><label for="login_email">E-mail</label><input class="inp" id="login_email" type="email" autocomplete="username" required/></div>
+    <div class="field"><label for="login_pass">Senha</label><input class="inp" id="login_pass" type="password" autocomplete="current-password" required/></div>
+    <button type="submit" class="btn btn-primary" style="width:100%;justify-content:center" id="loginBtn">Entrar</button>
+    <div id="loginError" role="alert" style="color:var(--red);font-size:13px;margin-top:10px;display:none"></div>
+  </form>
+</div>
+
 <!-- MAIN APP -->
 <div id="mainApp" class="app" style="display:none">
   <div class="sidebar" id="sidebar">
@@ -182,6 +195,7 @@ input,select,textarea{font-family:inherit}
     <div style="padding:12px 16px;border-top:1px solid var(--border)">
       <button class="btn btn-ghost btn-sm" style="width:100%;justify-content:center;font-size:12px" onclick="manualSync()">🔄 Sincronizar agora</button>
       <button class="btn btn-sm" style="width:100%;justify-content:center;font-size:11px;margin-top:6px;background:var(--redL);color:var(--red)" onclick="disconnectCloud()">⚙️ Reconfigurar nuvem</button>
+      <button class="btn btn-ghost btn-sm" style="width:100%;justify-content:center;font-size:12px;margin-top:6px" onclick="doLogout()">🔒 Sair</button>
     </div>
   </div>
   <div class="overlay-bg" id="overlayBg" onclick="closeSidebar()"></div>
@@ -268,7 +282,7 @@ async function connectSupabase(){
     if(error && error.code !== 'PGRST116') throw error;
     localStorage.setItem(SB_CREDS_KEY, JSON.stringify({url, key}));
     sbClient = client;
-    await initApp();
+    await startSession();
   } catch(e){
     document.getElementById('connectBtn').innerHTML = 'Conectar e Sincronizar';
     errEl.textContent = 'Erro: ' + (e.message||'Verifique a URL e a chave e tente novamente.');
@@ -282,11 +296,68 @@ async function tryAutoConnect(){
   try {
     const {url, key} = JSON.parse(creds);
     sbClient = window.supabase.createClient(url, key);
-    await initApp();
+    await startSession();
   } catch(e){ showSetup() }
 }
 
+// ═══════════════════════════════════════════════════════════
+// LOGIN
+// ═══════════════════════════════════════════════════════════
+const SNAPSHOT_KEY = 'fm_copia_antes_login';
+
+// Guarda uma única cópia do que estava neste aparelho antes da versão com login
+function snapshotLocal(){
+  try {
+    if(localStorage.getItem(SNAPSHOT_KEY)) return;
+    const copia = {};
+    Object.keys(TABLES).forEach(k=>{ const b=localStorage.getItem('fm_bak_'+k); if(b) copia[k]=JSON.parse(b) });
+    localStorage.setItem(SNAPSHOT_KEY, JSON.stringify({data:new Date().toISOString(), copia}));
+  } catch(e){ console.error('Snapshot error:', e) }
+}
+
+async function startSession(){
+  snapshotLocal();
+  sbClient.auth.onAuthStateChange((ev)=>{ if(ev==='SIGNED_OUT') showLogin() });
+  const { data, error } = await sbClient.auth.getSession();
+  // sem internet: abre com a cópia local, como antes
+  const semRede = !navigator.onLine || (error && error.name==='AuthRetryableFetchError');
+  if((data && data.session) || semRede) await initApp();
+  else showLogin();
+}
+
+function showLogin(){
+  document.getElementById('setupScreen').style.display = 'none';
+  document.getElementById('mainApp').style.display = 'none';
+  document.getElementById('modalOverlay').style.display = 'none';
+  document.getElementById('loginScreen').style.display = 'flex';
+}
+
+async function doLogin(ev){
+  ev.preventDefault();
+  const btn = document.getElementById('loginBtn');
+  const errEl = document.getElementById('loginError');
+  const pass = document.getElementById('login_pass');
+  errEl.style.display = 'none';
+  btn.disabled = true; btn.textContent = 'Entrando...';
+  try {
+    const { error } = await sbClient.auth.signInWithPassword({ email: document.getElementById('login_email').value.trim(), password: pass.value });
+    if(error) throw error;
+    pass.value = '';
+    await initApp();
+  } catch(e){
+    errEl.textContent = /invalid login/i.test(e.message||'') ? 'E-mail ou senha incorretos.' : 'Não foi possível entrar: ' + (e.message||'tente novamente.');
+    errEl.style.display = 'block';
+  } finally { btn.disabled = false; btn.textContent = 'Entrar' }
+}
+
+async function doLogout(){
+  if(!confirm('Sair do app neste aparelho?')) return;
+  await sbClient.auth.signOut({ scope: 'local' });
+  showLogin();
+}
+
 function showSetup(){
+  document.getElementById('loginScreen').style.display = 'none';
   document.getElementById('setupScreen').style.display = 'flex';
   document.getElementById('mainApp').style.display = 'none';
 }
@@ -328,6 +399,9 @@ function setSyncStatus(s){
 async function loadFromCloud(){
   setSyncStatus('syncing');
   try {
+    // sem login o banco devolve listas vazias; nunca trocar os dados por elas
+    const { data: auth } = await sbClient.auth.getSession();
+    if(!auth || !auth.session) throw new Error('Sem login ativo');
     for(const [key, table] of Object.entries(TABLES)){
       const { data, error } = await sbClient.from(table).select('*');
       if(error) throw error;
@@ -2082,14 +2156,17 @@ function vCat(selId){
   return sel.value;
 }
 
+let refreshTimer = null;
 async function initApp(){
+  document.getElementById('loginScreen').style.display='none';
   document.getElementById('setupScreen').style.display='none';
   document.getElementById('mainApp').style.display='flex';
   setSyncStatus('syncing');
   const ok=await loadFromCloud();
   if(!ok){ Object.keys(TABLES).forEach(k=>{const bak=localStorage.getItem('fm_bak_'+k);if(bak)try{DB[k]=JSON.parse(bak)}catch{}}) }
   render();
-  setInterval(async()=>{await loadFromCloud();render()},60000);}
+  if(refreshTimer) clearInterval(refreshTimer);
+  refreshTimer = setInterval(async()=>{await loadFromCloud();render()},60000);}
 
 tryAutoConnect();
 </script>
